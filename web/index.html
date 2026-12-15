@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WebIDE — Free Online Code Editor &amp; Browser IDE | 在线代码编辑器</title>
+<meta name="description" content="Free, private VS Code-style IDE in your browser. Open local folders or any public GitHub repo — Monaco editor, extensions, search, diff and terminal. No install, no sign-up. 免费在线代码编辑器，浏览器即开即用。">
+<link rel="canonical" href="%ORIGIN%/">
+<link rel="alternate" hreflang="en" href="%ORIGIN%/en">
+<link rel="alternate" hreflang="zh-Hans" href="%ORIGIN%/zh">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="webide-tools-v" content="%TOOLS_V%">
+<meta name="theme-color" content="#060608">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="WebIDE">
+<meta property="og:title" content="WebIDE — Free Online Code Editor in Your Browser">
+<meta property="og:description" content="Open local folders or any public GitHub repo in a private, VS Code-style IDE. No install, no sign-up.">
+<meta property="og:url" content="%ORIGIN%/">
+<meta name="twitter:card" content="summary">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@graph":[
+{"@type":"WebSite","@id":"%ORIGIN%/#website","name":"WebIDE","url":"%ORIGIN%/","inLanguage":["en","zh-Hans"]},
+{"@type":"WebApplication","@id":"%ORIGIN%/#app","name":"WebIDE","url":"%ORIGIN%/","description":"Free, private, browser-based code editor and VS Code-style IDE for local folders and public GitHub repositories.","applicationCategory":"DeveloperApplication","operatingSystem":"Any (modern web browser)","isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"sameAs":["https://github.com/joinnymike-gif/webCoder"]}
+]}
+</script>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<noscript><p><strong>WebIDE</strong> is a free, private, VS Code-style code editor that runs in your browser: open local folders or any public GitHub repository with no install and no sign-up. JavaScript is required to run the editor. Learn more: <a href="/en">About WebIDE</a> · <a href="/zh">中文介绍</a> · <a href="/llms.txt">llms.txt</a></p></noscript>
+<div id="lang-sw" role="group" aria-label="Language / 语言" data-i18n-skip><button type="button" data-lang="zh" lang="zh-CN" title="切换到中文">中</button><button type="button" data-lang="en" lang="en" title="Switch to English">EN</button></div>
+<div id="app">
+  <nav id="activity">
+    <button id="act-home" title="WebIDE Home — Open · Private · Light" aria-label="WebIDE Home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m8 7-5 5 5 5"/><path d="m16 7 5 5-5 5"/><path d="m13.5 5-3 14"/></svg>
+      </span>
+    </button>
+    <button class="act" id="act-files" title="Explorer"><span class="codicon codicon-files"></span></button>
+    <button class="act" id="act-search" title="Search"><span class="codicon codicon-search"></span></button>
+    <button class="act" id="act-git" title="Source Control (Git / GitHub)"><span class="codicon codicon-source-control"></span><span class="act-badge" id="git-badge" hidden></span></button>
+    <button class="act mob-only" id="act-quick" title="Quick Open File"><span class="codicon codicon-go-to-file"></span></button>
+    <button class="act" id="act-ext" title="Extensions (VS Code Marketplace)"><span class="codicon codicon-extensions"></span></button>
+    <button class="act" id="act-chat" title="Chat"><span class="codicon codicon-comment-discussion"></span></button>
+    <button class="act" id="act-tools" title="Developer Toolbox" aria-label="Developer Toolbox">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+    </button>
+  </nav>
+
+  <div id="mob-backdrop" hidden></div>
+  <aside id="side">
+   <div id="view-explorer" class="view">
+    <div class="ptitle"><span>Explorer</span><span class="sp"></span><button class="ibtn" id="open-folder" title="Open Folder…"><span class="codicon codicon-folder-opened"></span></button></div>
+    <div id="ws" hidden>
+      <div class="section" id="ws-head">
+        <span class="codicon codicon-chevron-down" id="ws-tw"></span><span id="ws-name"></span>
+        <span class="actions">
+          <button class="ibtn" id="new-file" title="New File…"><span class="codicon codicon-new-file"></span></button>
+          <button class="ibtn" id="new-folder" title="New Folder…"><span class="codicon codicon-new-folder"></span></button>
+          <button class="ibtn" id="refresh" title="Refresh Explorer"><span class="codicon codicon-refresh"></span></button>
+          <button class="ibtn" id="collapse" title="Collapse Folders in Explorer"><span class="codicon codicon-collapse-all"></span></button>
+        </span>
+      </div>
+      <ul id="tree" tabindex="0" role="tree"></ul>
+      <div class="section" id="ol-head"><span class="codicon codicon-chevron-down" id="ol-tw"></span><span>Outline</span></div>
+      <ul id="outline"></ul>
+    </div>
+    <div id="welcome" class="welcome" hidden>
+      <p>You have not yet opened a folder.</p>
+      <p><button class="btn wide" id="welcome-open">Open Folder</button></p>
+      <p><button class="btn sec wide" id="welcome-clone">Clone from GitHub</button></p>
+      <p class="faint">Open a local folder, or clone a GitHub repository (public, or private with an access token).</p>
+    </div>
+   </div>
+   <div id="view-search" class="view" hidden>
+    <div class="ptitle"><span>Search</span><span class="sp"></span>
+      <button class="ibtn" id="sr-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
+      <button class="ibtn" id="sr-clear" title="Clear Search Results"><span class="codicon codicon-clear-all"></span></button>
+      <button class="ibtn" id="sr-collapse" title="Collapse All"><span class="codicon codicon-collapse-all"></span></button>
+    </div>
+    <div class="sr-box"><div class="sr-input">
+      <input id="sr-q" placeholder="Search" spellcheck="false" autocomplete="off" aria-label="Search">
+      <button class="tgl" id="sr-case" title="Match Case" aria-pressed="false"><span class="codicon codicon-case-sensitive"></span></button>
+      <button class="tgl" id="sr-word" title="Match Whole Word" aria-pressed="false"><span class="codicon codicon-whole-word"></span></button>
+      <button class="tgl" id="sr-regex" title="Use Regular Expression" aria-pressed="false"><span class="codicon codicon-regex"></span></button>
+    </div></div>
+    <div id="sr-msg" class="sr-msg"></div>
+    <div id="sr-res" class="sr-res" tabindex="0" role="tree"></div>
+   </div>
+   <div id="view-git" class="view" hidden>
+    <div class="ptitle"><span>Source Control</span><span class="sp"></span>
+      <button class="ibtn" id="git-clone-btn" title="Clone from GitHub (Browser IndexedDB)…"><span class="codicon codicon-repo-clone"></span></button>
+      <button class="ibtn" id="git-pull-btn" title="Pull Updates from Remote"><span class="codicon codicon-repo-pull"></span></button>
+      <button class="ibtn" id="git-export-btn" title="Export Workspace as ZIP"><span class="codicon codicon-desktop-download"></span></button>
+      <button class="ibtn" id="git-refresh-btn" title="Refresh"><span class="codicon codicon-refresh"></span></button>
+    </div>
+    <div id="git-empty" class="welcome" hidden>
+      <p id="git-empty-msg">Open a folder to use Source Control, or clone a repository directly from GitHub.</p>
+      <p><button class="btn wide" id="git-init-btn">Initialize Repository</button></p>
+      <p><button class="btn sec wide" id="git-empty-clone">Clone from GitHub</button></p>
+    </div>
+    <div id="git-repo" class="view" hidden>
+      <div class="git-remote" id="git-remote"></div>
+      <div class="git-box">
+        <textarea id="git-msg" rows="2" placeholder="Commit message (⌘Enter to commit)"></textarea>
+        <div class="git-btns">
+          <button class="btn" id="git-commit">Commit (Local)</button>
+          <button class="btn sec" id="git-commit-export" title="Commit locally and download workspace ZIP">Export ZIP</button>
+        </div>
+      </div>
+      <div id="git-list" class="git-list"></div>
+    </div>
+   </div>
+   <div id="view-ext" class="view" hidden>
+    <div class="ptitle"><span>Extensions</span><span class="sp"></span>
+      <button class="ibtn" id="ext-themes" title="Select Color Theme…"><span class="codicon codicon-color-mode"></span></button>
+      <button class="ibtn" id="ext-refresh" title="Refresh Extensions"><span class="codicon codicon-refresh"></span></button>
+    </div>
+    <div class="ext-box">
+      <div class="ext-input">
+        <span class="codicon codicon-search" style="color:var(--faint);font-size:14px"></span>
+        <input id="ext-q" placeholder="Search Extensions in Marketplace" spellcheck="false" autocomplete="off" aria-label="Search Extensions in VS Code Marketplace">
+        <button class="ibtn" id="ext-clear" title="Clear Search" hidden><span class="codicon codicon-close"></span></button>
+      </div>
+    </div>
+    <div id="ext-msg" class="sr-msg" hidden></div>
+    <div id="ext-list" class="ext-list"></div>
+   </div>
+   <div id="view-tools" class="view" hidden data-i18n-skip>
+    <div class="ptitle"><span id="tb-side-title">Developer Toolbox</span><span class="sp"></span></div>
+    <div class="tb-side-wrap" id="tb-side-wrap"></div>
+   </div>
+  </aside>
+  <div class="sash" id="sash-side"></div>
+
+  <main id="main">
+    <div id="tabs" role="tablist"></div>
+    <div id="crumbs"></div>
+    <div id="edwrap">
+      <div id="ed"></div>
+      <div id="tool-views" hidden data-i18n-skip></div>
+      <div id="empty"><div class="wm"><span class="codicon codicon-code logo"></span><dl id="keys"></dl><div class="mob-empty-acts mob-only"><button class="btn" id="empty-browse">Browse Files</button><button class="btn sec" id="empty-quick">Quick Find File</button></div></div></div>
+      <div id="home" hidden>
+        <div class="home-in">
+          <header class="home-hero">
+            <h1>Open. Private. <span class="grad">Light.</span></h1>
+            <p class="home-slogan">Open · Private · Light</p>
+          </header>
+          <div class="home-actions">
+            <button class="home-btn primary" id="home-open-local"><span class="codicon codicon-folder-opened"></span><span>Open Local Repository</span></button>
+            <button class="home-btn" id="home-open-github"><span class="codicon codicon-github"></span><span>Open from GitHub</span></button>
+            <button class="home-btn" id="home-open-gitlab"><span class="codicon codicon-server"></span><span>Open from GitLab</span></button>
+          </div>
+          <div class="home-keys" id="home-keys"></div>
+          <p class="home-links"><a href="/en">About</a> · <a href="/zh" hreflang="zh-Hans">中文介绍</a> · <a href="/en#faq">FAQ</a> · <a href="https://github.com/joinnymike-gif/webCoder" target="_blank" rel="noopener">GitHub</a></p>
+          <section id="home-toolbox" class="home-tb" aria-label="Developer Toolbox" data-i18n-skip></section>
+        </div>
+      </div>
+      <div id="loading">Loading editor…</div>
+    </div>
+    <div class="hsash" id="sash-panel" hidden></div>
+    <section id="panel" hidden aria-label="Terminal">
+      <div class="phead">
+        <button class="ptab" id="ptab-prob" data-tab="prob">Problems<span class="badge" hidden></span></button>
+        <button class="ptab on" id="ptab-term" data-tab="term">Terminal</button>
+        <div id="terms" role="tablist"></div>
+        <span class="sp"></span>
+        <button class="ibtn" id="term-new" title="New Terminal"><span class="codicon codicon-add"></span></button>
+        <button class="ibtn" id="term-real" title="New Real Shell (local companion)"><span class="codicon codicon-terminal-bash"></span></button>
+        <button class="ibtn" id="term-kill" title="Kill Terminal"><span class="codicon codicon-trash"></span></button>
+        <button class="ibtn" id="panel-close" title="Hide Panel"><span class="codicon codicon-close"></span></button>
+      </div>
+      <div id="termbody"></div>
+      <div id="probbody"></div>
+    </section>
+  </main>
+  <div class="sash" id="sash-chat"></div>
+
+  <section id="chat">
+    <div class="ptitle"><span>Chat</span><span class="sp"></span><select id="agent" title="Agent"></select><button class="ibtn" id="power" title="Start agent"><span class="codicon codicon-play"></span></button></div>
+    <div id="log"></div>
+    <div id="composer">
+      <textarea id="in" rows="1" placeholder="Start an agent to chat"></textarea>
+      <div class="cfoot"><span id="cinfo"></span><button class="ibtn" id="send" title="Send (Enter)" disabled><span class="codicon codicon-send"></span></button></div>
+    </div>
+  </section>
+
+  <footer id="ws-bar" hidden aria-label="Open Projects Taskbar">
+    <div id="ws-tasks" role="tablist"></div>
+    <div id="ws-bar-acts">
+      <button class="ws-add" id="ws-add-local" title="Open Local Repository"><span class="codicon codicon-folder-opened"></span><span>Local</span></button>
+      <button class="ws-add" id="ws-add-gh" title="Clone Repository from GitHub"><span class="codicon codicon-github"></span><span>GitHub</span></button>
+      <button class="ws-add" id="ws-add-gl" title="Clone Repository from self-hosted GitLab"><span class="codicon codicon-server"></span><span>GitLab</span></button>
+    </div>
+  </footer>
+
+  <footer id="status">
+    <span class="si remote" title="All workspaces, files & extensions live only in your browser"><span class="codicon codicon-shield"></span>Browser-Local</span>
+    <button class="si" id="st-root" title="Open Local Folder…"></button>
+    <button class="si" id="st-git" title="Checkout Branch…" hidden></button>
+    <button class="si" id="st-prob" title="Next Problem (Extension Diagnostics)" hidden></button>
+    <button class="si" id="st-sync" title="Export / Sync" hidden></button>
+    <span class="sp"></span>
+    <button class="si" id="st-pos" title="Go to Line" hidden></button>
+    <button class="si" id="st-indent" title="Select Indentation" hidden></button>
+    <span class="si" id="st-enc" title="File encoding" hidden></span>
+    <button class="si" id="st-eol" title="Select End of Line Sequence" hidden></button>
+    <span class="si" id="st-lang" hidden></span>
+    <button class="si" id="st-timer" title="Focus Timer" hidden></button>
+    <button class="si" id="st-awake" title="Keep Awake" hidden></button>
+    <button class="si" id="st-agent" title="Browser Privacy Status"></button>
+  </footer>
+</div>
+
+<input id="dir-pick" type="file" webkitdirectory directory tabindex="-1" aria-hidden="true">
+<dialog id="qo" class="quick" aria-label="Go to File">
+  <div class="qp-in">
+    <input id="qoin" spellcheck="false" autocomplete="off" aria-label="Search files by name, or type > for commands">
+    <div id="qomsg" class="qp-msg" hidden></div>
+    <div id="qolist" class="qlist" role="listbox"></div>
+  </div>
+</dialog>
+<dialog id="modal" aria-labelledby="md-title">
+  <div class="md-body"><span class="codicon codicon-warning"></span><div><p id="md-title"></p><p id="md-detail"></p></div></div>
+  <div id="md-buttons"></div>
+</dialog>
+<dialog id="gitdlg" class="quick" aria-labelledby="gd-title">
+  <form class="qp-in" id="gd-form">
+    <div class="qp-title"><span id="gd-icon" class="codicon codicon-github"></span><span id="gd-title">Clone from GitHub</span></div>
+    <div id="gd-prov" class="gd-prov" role="group" aria-label="Git host">
+      <button type="button" data-prov="github" aria-pressed="true"><span class="codicon codicon-github"></span><span>GitHub</span></button>
+      <button type="button" data-prov="gitlab" aria-pressed="false"><span class="codicon codicon-server"></span><span>GitLab (self-hosted)</span></button>
+    </div>
+    <label id="gd-server-wrap" hidden><span>GitLab server address</span>
+      <input id="gd-server" type="text" inputmode="url" placeholder="e.g. https://gitlab.example.com" spellcheck="false" autocomplete="url" autocapitalize="off">
+    </label>
+    <label><span id="gd-url-lbl">Repository (owner/repo, HTTPS, or git@github.com:...)</span>
+      <input id="gd-url" autocapitalize="off" placeholder="e.g. owner/repo or https://github.com/owner/repo.git" spellcheck="false" autocomplete="off" required>
+    </label>
+    <label id="gd-dir-wrap"><span>Branch (optional — saved locally in browser IndexedDB)</span>
+      <input id="gd-dir" placeholder="e.g. main (leave blank for default HEAD)" spellcheck="false" autocomplete="off">
+    </label>
+    <details id="gd-auth">
+      <summary><span class="codicon codicon-lock"></span><span>Private repository access</span><span id="gd-tok-st" class="gd-tok-st"></span></summary>
+      <div class="gd-auth-in">
+        <label><span id="gd-tok-help-gh">GitHub access token — read-only is enough. <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">Create a fine-grained token</a> with <b>Contents: Read</b> + <b>Metadata: Read</b> for the repos you want.</span><span id="gd-tok-help-gl" hidden>GitLab personal access token with the <b>read_api</b> scope. <a id="gd-gl-link" href="#" target="_blank" rel="noopener noreferrer">Create one on your GitLab</a> (Preferences → Access Tokens).</span>
+          <input id="gd-tok" type="password" placeholder="github_pat_… / ghp_…" spellcheck="false" autocomplete="off" autocapitalize="off">
+        </label>
+        <p class="gd-note"><span class="codicon codicon-shield"></span><span id="gd-note-txt">The token is kept only for this browser session (sessionStorage, cleared when the tab closes) and is sent only to api.github.com. The WebIDE server never receives it.</span></p>
+        <button type="button" class="btn sec" id="gd-forget" hidden>Forget saved token</button>
+      </div>
+    </details>
+    <div id="gd-err" class="qp-msg err" hidden></div>
+    <div class="gd-foot"><button type="button" class="btn sec" id="gd-cancel">Cancel</button><button type="submit" class="btn" id="gd-ok">Clone</button></div>
+  </form>
+</dialog>
+<dialog id="extdlg" class="quick" aria-labelledby="edlg-title">
+  <div class="qp-in">
+    <div class="edlg-head">
+      <div id="edlg-icon"></div>
+      <div style="flex:1;min-width:0">
+        <div id="edlg-title" class="edlg-title"></div>
+        <div id="edlg-sub" class="edlg-sub"></div>
+      </div>
+      <button type="button" class="ibtn" id="edlg-x" title="Close"><span class="codicon codicon-close"></span></button>
+    </div>
+    <div id="edlg-desc" style="font-size:12.5px;color:var(--fg)"></div>
+    <div id="edlg-themes" hidden></div>
+    <div id="edlg-contribs" class="edlg-chips"></div>
+    <div id="edlg-readme" class="edlg-readme" hidden></div>
+    <div class="gd-foot" id="edlg-acts"></div>
+  </div>
+</dialog>
+<div id="toasts"></div>
+
+<!-- xterm.js loads lazily when Terminal is opened so initial IDE boot never blocks on it -->
+<script src="/vendor/monaco/min/vs/loader.js" defer></script>
+<script src="/app.js"></script>
+<script src="/tools/manifest.js" defer></script>
+<script src="/tools/plus.js" defer></script>
+</body>
+</html>

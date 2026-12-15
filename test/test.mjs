@@ -1,0 +1,490 @@
+// Self-check: node test/test.mjs
+// Verifies stateless server security, zero server-side storage, CORS/CSRF guards,
+// public host allowlisting, anti-crawler rules, token UA/IP binding, IP rate limits,
+// and removal of cross-client server filesystem/extension/shell endpoints.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const dir = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.join(dir, '..');
+const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'webide-stateless-')));
+
+// Syntax check the split frontend bundles (web/app.js + web/ext-host.js) as part of self-check.
+// web/index.html is a thin shell: it must reference the external bundles, contain no inline
+// executable script, and load no code from CDN hosts (all dependencies are self-hosted).
+const html = fs.readFileSync(path.join(rootDir, 'web', 'index.html'), 'utf8');
+const appJs = fs.readFileSync(path.join(rootDir, 'web', 'app.js'), 'utf8');
+const extHostJs = fs.readFileSync(path.join(rootDir, 'web', 'ext-host.js'), 'utf8');
+new Function(appJs);
+new Function(extHostJs);
+const toolJsFiles = ['manifest.js', 'shell.js', 'dev.js', 'extra.js', 'media.js', 'docs.js', 'sys.js', 'ssh.js'];
+for (const tf of toolJsFiles) {
+  const src = fs.readFileSync(path.join(rootDir, 'web', 'tools', tf), 'utf8');
+  new Function(src);
+  assert.ok(!/cdn\.jsdelivr\.net|cdnjs\.cloudflare\.com/.test(src), `no CDN hosts in web/tools/${tf}`);
+  assert.ok(!/\beval\s*\(|new\s+Function\s*\(/.test(src), `no eval/new Function in web/tools/${tf}`);
+}
+const manifestSrc = fs.readFileSync(path.join(rootDir, 'web', 'tools', 'manifest.js'), 'utf8');
+assert.equal((manifestSrc.match(/\{\s*id:\s*'[a-z]+',\s*cat:\s*'/g) || []).length, 46, 'toolbox manifest registers all 46 Tier A + B tools');
+assert.ok(/id:\s*'screenshot'/.test(manifestSrc), 'toolbox manifest registers screenshot tool');
+for (const docId of ['wordview', 'excelview', 'pptview', 'pdfview']) {
+  assert.ok(new RegExp(`id:\\s*'${docId}',\\s*cat:\\s*'media'`).test(manifestSrc), `toolbox manifest registers ${docId} under media`);
+}
+assert.ok(!/id:\s*'tunnels'/.test(manifestSrc), 'toolbox manifest removes tunnels tool');
+assert.ok(html.includes('<script src="/app.js"></script>'), 'index.html loads /app.js');
+assert.ok(html.includes('<link rel="stylesheet" href="/app.css">'), 'index.html loads /app.css');
+assert.ok(!/<script(?![^>]*\bsrc=)[^>]*>/.test(html.replace(/<script type="application\/ld\+json">[\s\S]*?<\/script>/, '')), 'index.html has no inline executable script');
+assert.ok(!/cdn\.jsdelivr\.net|cdnjs\.cloudflare\.com/.test(html + appJs), 'no CDN script/style hosts remain in the app');
+// GitHub token: sessionStorage only, legacy localStorage copy deleted, never persisted.
+assert.ok(appJs.includes('sessionStorage.webideGhToken'), 'gh token stored in sessionStorage');
+assert.ok(appJs.includes("localStorage.removeItem('webideGhToken')"), 'legacy localStorage gh token is deleted');
+assert.ok(!/localStorage\.webideGhToken\s*=/.test(appJs) && !appJs.includes('localStorage.webideGhToken ||'), 'gh token is never written to/read from localStorage');
+// Extension sandbox: code runs in the opaque-origin host, not in the page.
+assert.ok(appJs.includes("setAttribute('sandbox', 'allow-scripts')"), 'extension host iframe is sandboxed without allow-same-origin');
+assert.ok(!appJs.includes('__webideExtDefine'), 'page no longer defines the in-page extension factory hook');
+assert.ok(extHostJs.includes('__webideExtDefine'), 'extension factory hook lives in the sandbox host');
+// Step 3 (companion): the execution layer is a separate user-run program, never part of
+// the server. It must parse, bind loopback in the page's CSP only, and the pairing token
+// is sessionStorage-only in the page.
+const bridgeSrc = fs.readFileSync(path.join(rootDir, 'bridge.mjs'), 'utf8');
+const companionFile = path.join(rootDir, 'companion', 'companion.mjs');
+assert.equal(spawnSync(process.execPath, ['--check', companionFile]).status, 0, 'companion parses');
+assert.ok(bridgeSrc.includes('ws://127.0.0.1:*') && bridgeSrc.includes('http://localhost:*'), 'app CSP connect-src allows loopback companion only');
+assert.ok(bridgeSrc.includes("object-src 'self' blob:"), 'app CSP allows blob object-src for local PDF preview');
+assert.ok(!/connect-src[^;]*https:\/\/\*/.test(bridgeSrc), 'connect-src has no wildcard hosts');
+assert.ok(appJs.includes('webideCompToken') && appJs.includes("sessionStorage.getItem('webideCompToken')"), 'companion token kept in sessionStorage');
+assert.ok(!appJs.includes('localStorage.webideComp'), 'companion token never touches localStorage');
+assert.ok(appJs.includes("'/term?token='"), 'companion terminal connects over authenticated WebSocket');
+// Step 4 (incremental snapshots): content-addressed blobs (SHA-256), manifest snapshot
+// records (no inline content in new writers), OPFS backend with IndexedDB fallback.
+assert.ok(appJs.includes("createObjectStore('blobs'") && appJs.includes('IDB_VER = 2'), 'blobs object store exists (IDB v2)');
+assert.ok(appJs.includes("crypto.subtle.digest('SHA-256'"), 'blob ids are SHA-256 content hashes');
+assert.ok(appJs.includes("getDirectoryHandle('webide-blobs'") && appJs.includes('navigator.storage?.getDirectory'), 'OPFS blob backend is feature-detected');
+assert.ok(appJs.includes('async function snapshotPut') && appJs.includes('async function snapshotBytes'), 'snapshot manifest helpers exist');
+assert.ok(!/dbPut\('snapshots', \{[^}]*\bcontent:/.test(appJs) && !appJs.includes('snapRecs'), 'no snapshot writer inlines file content anymore');
+// Option (a) distribution: npm package + one-command CLI launcher.
+const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+const cliFile = path.join(rootDir, 'bin', 'webcoder.mjs');
+assert.equal(pkg.name, 'webcoder', 'npm package name is webcoder');
+assert.equal(pkg.bin?.webcoder, 'bin/webcoder.mjs', 'package exposes the webcoder bin');
+assert.ok(pkg.files?.includes('bridge.mjs') && pkg.files?.includes('web/'), 'published files cover server + frontend');
+assert.equal(spawnSync(process.execPath, ['--check', cliFile]).status, 0, 'CLI parses');
+const cliSrc = fs.readFileSync(cliFile, 'utf8');
+assert.ok(cliSrc.includes("'.webcoder'") && cliSrc.includes('run.json'), 'CLI keeps run state under ~/.webcoder');
+assert.ok(cliSrc.includes('47321'), 'CLI has a base port to scan from');
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function waitReady(baseUrl) {
+  for (let i = 0; i < 50; i++) {
+    try { const r = await fetch(baseUrl + '/health'); if (r.ok) return; } catch {}
+    await sleep(100);
+  }
+  throw new Error('Bridge did not become ready: ' + baseUrl);
+}
+
+function rawHttp(port, reqPath, method = 'GET', headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: reqPath, method, headers }, res => {
+      let body = '';
+      res.on('data', d => body += d);
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+const PORT = 47399, B = `http://127.0.0.1:${PORT}`;
+const bridge = spawn(process.execPath, [path.join(rootDir, 'bridge.mjs')], {
+  env: { ...process.env, HOME: home, WEBIDE_PORT: PORT },
+  stdio: 'inherit',
+});
+
+let prodBridge = null, companionProc = null;
+try {
+  await waitReady(B);
+  const f = (p, o = {}) => fetch(B + p, o);
+
+  // Page, CSP & security/robots headers
+  const page = await f('/');
+  assert.equal(page.status, 200, 'serves index.html');
+  const pageHtml = await page.text();
+  assert.match(pageHtml, /<script src="\/app\.js\?v=[0-9a-f]{12}"><\/script>/, 'index.html pins app.js by content version (no stale-bundle mismatch)');
+  assert.match(pageHtml, /href="\/app\.css\?v=[0-9a-f]{12}"/, 'index.html pins app.css by content version');
+  assert.equal((await f(pageHtml.match(/src="(\/app\.js\?v=[0-9a-f]+)"/)[1])).status, 200, 'versioned /app.js URL is served');
+  const csp = page.headers.get('content-security-policy') || '';
+  assert.ok(csp.includes('script-src') && csp.includes('blob:') && !csp.includes("'unsafe-eval'"), 'CSP allows blob scripts without unsafe-eval');
+  const scriptSrc = (csp.match(/script-src[^;]*/) || [''])[0];
+  assert.ok(scriptSrc.includes("'self'") && !scriptSrc.includes("'unsafe-inline'") && !/jsdelivr|cdnjs/.test(scriptSrc), 'CSP script-src is same-origin only, no unsafe-inline, no CDN');
+
+  // Split static assets: app bundles, sandbox host page, self-hosted vendor tree
+  const appJsRes = await f('/app.js');
+  assert.equal(appJsRes.status, 200, 'serves /app.js');
+  assert.ok((appJsRes.headers.get('content-type') || '').includes('javascript'), '/app.js is javascript');
+  const appEtag = appJsRes.headers.get('etag');
+  assert.ok(appEtag, '/app.js has an etag');
+  assert.equal((await f('/app.js', { headers: { 'if-none-match': appEtag } })).status, 304, '/app.js honours If-None-Match');
+  assert.equal((await f('/app.css')).status, 200, 'serves /app.css');
+  const extHostRes = await f('/ext-host.html');
+  assert.equal(extHostRes.status, 200, 'serves /ext-host.html');
+  assert.ok((extHostRes.headers.get('content-security-policy') || '').includes("frame-ancestors 'self'"), 'ext-host page is frameable only by the app');
+  assert.equal((await f('/ext-host.js')).status, 200, 'serves /ext-host.js');
+  const loaderRes = await f('/vendor/monaco/min/vs/loader.js');
+  assert.equal(loaderRes.status, 200, 'serves self-hosted Monaco loader');
+  assert.ok((loaderRes.headers.get('cache-control') || '').includes('immutable'), 'vendor assets are immutable-cached');
+  assert.equal((await f('/vendor/xterm/xterm.js')).status, 200, 'serves self-hosted xterm');
+  for (const tf of toolJsFiles) {
+    const tr = await f(`/tools/${tf}`);
+    assert.equal(tr.status, 200, `serves /tools/${tf}`);
+    assert.ok((tr.headers.get('content-type') || '').includes('javascript'), `/tools/${tf} is javascript`);
+  }
+  assert.equal((await f('/tools/tools.css')).status, 200, 'serves /tools/tools.css');
+  assert.notEqual((await f('/tools/../bridge.mjs')).status, 200, 'tools traversal outside web/ is never served');
+  // Companion self-host & smart bootstrap installers (also verify Dockerfile & CLI User-Agents work)
+  const dockerfile = fs.readFileSync(path.join(rootDir, 'Dockerfile'), 'utf8');
+  assert.ok(
+    dockerfile.includes('companion/companion.mjs') && dockerfile.includes('companion/install.sh') && dockerfile.includes('companion/install.ps1'),
+    'Dockerfile copies companion bootstrap scripts and companion.mjs'
+  );
+  const compDl = await f('/companion/companion.mjs?dl=1');
+  assert.equal(compDl.status, 200, 'serves /companion/companion.mjs');
+  assert.ok((compDl.headers.get('content-disposition') || '').includes('webide-companion.mjs'), 'dl=1 sets attachment disposition');
+  const instShRes = await f('/companion/install.sh', { headers: { 'user-agent': 'curl/8.7.1' } });
+  assert.equal(instShRes.status, 200, 'curl user-agent can fetch /companion/install.sh');
+  const instSh = await instShRes.text();
+  assert.ok(instSh.includes(`ORIGIN="${B}"`) && instSh.includes('have_node18'), 'install.sh fills origin and checks Node >= 18');
+  const instPsRes = await f('/companion/install.ps1', { headers: { 'user-agent': 'Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041.4412' } });
+  assert.equal(instPsRes.status, 200, 'PowerShell user-agent can fetch /companion/install.ps1');
+  const instPs = await instPsRes.text();
+  assert.ok(instPs.includes(`$Origin = '${B}'`) && instPs.includes('Get-Command node'), 'install.ps1 fills origin and checks Node');
+  const compCliRes = await f('/companion/companion.mjs', { headers: { 'user-agent': 'curl/8.7.1' } });
+  assert.equal(compCliRes.status, 200, 'curl user-agent can fetch /companion/companion.mjs');
+  assert.notEqual((await f('/companion/../bridge.mjs')).status, 200, 'companion traversal outside companion/ is never served');
+  assert.notEqual((await f('/vendor/../bridge.mjs')).status, 200, 'static traversal outside web/ is never served');
+  assert.notEqual((await f('/vendor/%2e%2e/bridge.mjs')).status, 200, 'encoded static traversal is never served');
+  assert.equal(page.headers.get('x-frame-options'), 'DENY');
+  assert.ok((page.headers.get('x-robots-tag') || '').startsWith('index'), 'app page is indexable');
+  assert.ok(pageHtml.includes(`<link rel="canonical" href="${B}/">`) && !pageHtml.includes('%ORIGIN%') && !pageHtml.includes('%TOOLS_V%'), 'absolute canonical and tools version filled');
+
+  const robots = await f('/robots.txt');
+  assert.equal(robots.status, 200, 'serves robots.txt');
+  const robotsTxt = await robots.text();
+  assert.ok(robotsTxt.includes('Allow: /') && robotsTxt.includes('Disallow: /proxy/') && robotsTxt.includes(`Sitemap: ${B}/sitemap.xml`), 'robots allows pages, hides API, links sitemap');
+
+  // SEO / AEO entry points
+  for (const [pth, needle] of [['/en', `href="${B}/en"`], ['/zh', 'lang="zh-Hans"'], ['/llms.txt', `${B}/en`], ['/sitemap.xml', `<loc>${B}/zh</loc>`], ['/favicon.svg', '<svg']]) {
+    const r = await f(pth);
+    const body = await r.text();
+    assert.equal(r.status, 200, `serves ${pth}`);
+    assert.ok(body.includes(needle) && !body.includes('%ORIGIN%'), `${pth} content`);
+  }
+  for (const pth of ['/en', '/zh']) {
+    const ld = (await (await f(pth)).text()).match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+    assert.ok(JSON.parse(ld[1])['@graph'].some(n => n['@type'] === 'FAQPage'), `${pth} has valid FAQPage JSON-LD`);
+  }
+
+  // Search / AI answer engines may read public pages, never session or proxy
+  for (const goodUa of ['Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)', 'Mozilla/5.0 (compatible; GPTBot/1.0)', 'Sogou web spider/4.0', 'Mozilla/5.0 (compatible; PerplexityBot/1.0)']) {
+    assert.equal((await f('/', { headers: { 'user-agent': goodUa } })).status, 200, `allows search/AI bot on /: ${goodUa}`);
+    assert.equal((await f('/en', { headers: { 'user-agent': goodUa } })).status, 200, `allows search/AI bot on /en: ${goodUa}`);
+    const rs = await f('/session', { method: 'POST', headers: { origin: B, 'sec-fetch-site': 'same-origin', 'user-agent': goodUa } });
+    assert.equal(rs.status, 403, `blocks search/AI bot on /session: ${goodUa}`);
+  }
+
+  // Anti-crawler blocking
+  for (const botUa of ['python-requests/2.31.0', 'Scrapy/2.11', 'Mozilla/5.0 (compatible; SemrushBot/7)', 'curl/8.7.1']) {
+    const r = await f('/', { headers: { 'user-agent': botUa } });
+    assert.equal(r.status, 403, `blocks bot UA on /: ${botUa}`);
+    const rs = await f('/session', { method: 'POST', headers: { origin: B, 'sec-fetch-site': 'same-origin', 'user-agent': botUa } });
+    assert.equal(rs.status, 403, `blocks bot UA on /session: ${botUa}`);
+  }
+  assert.equal((await f('/health', { headers: { 'user-agent': 'curl/8.7.1' } })).status, 200, '/health stays reachable for monitors');
+
+  // Session, token UA binding, & CORS/CSRF guards
+  assert.equal((await f('/proxy/ext/search?q=dracula')).status, 401, 'proxy requires bearer token');
+  assert.equal((await f('/session', { method: 'POST', headers: { origin: 'http://evil.test', 'sec-fetch-site': 'cross-site' } })).status, 403, 'rejects cross-origin session');
+  assert.equal((await f('/proxy/ext/search', { headers: { origin: 'http://evil.test' } })).status, 403, 'rejects bad origin');
+  const BROWSER_UA = 'Mozilla/5.0 TestBrowser/1.0';
+  const sRes = await f('/session', { method: 'POST', headers: { origin: B, 'sec-fetch-site': 'same-origin', 'user-agent': BROWSER_UA } });
+  assert.equal(sRes.status, 200, 'issues same-origin session');
+  const { token, mode } = await sRes.json();
+  assert.equal(mode, 'browser-only');
+  const H = { authorization: 'Bearer ' + token, 'user-agent': BROWSER_UA };
+
+  // Replaying token with mismatched UA is rejected
+  assert.equal((await f('/proxy/ext/search?q=test', { headers: { authorization: 'Bearer ' + token, 'user-agent': 'Mozilla/5.0 DifferentBrowser/2.0' } })).status, 401, 'rejects token with mismatched UA');
+
+  // Ensure server-side storage / FS / shell / agent / git / ext endpoints are completely gone
+  for (const gone of ['/root', '/projects', '/fs/browse', '/fs/tree', '/fs/file?path=x', '/fs/search?q=a', '/git/status', '/ext/installed', '/agents']) {
+    assert.equal((await f(gone, { headers: H })).status, 404, `removed server endpoint ${gone}`);
+  }
+  for (const gonePost of ['/term', '/agent/start', '/ext/install', '/git/clone', '/root']) {
+    assert.equal((await f(gonePost, { method: 'POST', headers: H, body: '{}' })).status, 404, `removed POST endpoint ${gonePost}`);
+  }
+
+  // Proxy input validation (SSRF / traversal / scheme checks)
+  assert.equal((await f('/proxy/ext/vsix?url=' + encodeURIComponent('https://evil.example.com/x.vsix'), { headers: H })).status, 400, 'rejects untrusted vsix host');
+  assert.equal((await f('/proxy/ext/vsix?url=' + encodeURIComponent('http://open-vsx.org/x.vsix'), { headers: H })).status, 400, 'rejects non-HTTPS vsix');
+  assert.equal((await f('/proxy/github/meta?repo=' + encodeURIComponent('../../etc/passwd'), { headers: H })).status, 400, 'rejects invalid repo slug');
+  assert.equal((await f('/proxy/github/archive?repo=octocat/Hello-World&branch=..', { headers: H })).status, 400, 'rejects traversal branch');
+  assert.equal((await f('/proxy/ext/vsix?url=' + encodeURIComponent('https://user:pw@open-vsx.org/x.vsix'), { headers: H })).status, 400, 'rejects credentials in vsix URL');
+  const errRes = await f('/proxy/github/meta?repo=a/b', { headers: H }); // no network in CI => 500 must stay generic
+  if (errRes.status === 500) assert.equal(await errRes.text(), 'internal error', 'hides internal error details');
+
+  // Verify public host allowlist, reverse-proxy client IP resolution, & 429 rate limiting
+  const PROD_PORT = 47400;
+  prodBridge = spawn(process.execPath, [path.join(rootDir, 'bridge.mjs')], {
+    env: {
+      ...process.env,
+      HOME: home,
+      WEBIDE_PORT: PROD_PORT,
+      WEBIDE_PUBLIC_HOSTS: 'ide.example.com',
+      WEBIDE_TRUST_PROXY: '1',
+      WEBIDE_RL_PAGE: '2',
+      WEBIDE_RL_SESSION: '2',
+      WEBIDE_NOINDEX: '1',
+    },
+    stdio: 'pipe',
+  });
+  await waitReady(`http://127.0.0.1:${PROD_PORT}`);
+
+  const badHost = await rawHttp(PROD_PORT, '/', 'GET', { host: 'evil.example.com', 'user-agent': BROWSER_UA });
+  assert.equal(badHost.status, 403, 'rejects non-allowlisted public Host');
+
+  const okHost1 = await rawHttp(PROD_PORT, '/', 'GET', { host: 'ide.example.com', 'user-agent': BROWSER_UA, 'x-real-ip': '203.0.113.10' });
+  const okHost2 = await rawHttp(PROD_PORT, '/', 'GET', { host: 'ide.example.com', 'user-agent': BROWSER_UA, 'x-real-ip': '203.0.113.10' });
+  const rlHit = await rawHttp(PROD_PORT, '/', 'GET', { host: 'ide.example.com', 'user-agent': BROWSER_UA, 'x-real-ip': '203.0.113.10' });
+  const otherIp = await rawHttp(PROD_PORT, '/', 'GET', { host: 'ide.example.com', 'user-agent': BROWSER_UA, 'x-real-ip': '203.0.113.11' });
+  assert.equal(okHost1.status, 200);
+  assert.equal(okHost2.status, 200);
+  assert.equal(rlHit.status, 429, 'enforces per-IP rate limit');
+  assert.ok(Number(rlHit.headers['retry-after']) >= 1, 'includes Retry-After header on 429');
+  assert.equal(otherIp.status, 200, 'isolates rate limit bucket by client IP');
+  const cfSpoof = await rawHttp(PROD_PORT, '/', 'GET', { host: 'ide.example.com', 'user-agent': BROWSER_UA, 'x-real-ip': '203.0.113.10', 'cf-connecting-ip': '198.51.100.99' });
+  assert.equal(cfSpoof.status, 429, 'spoofed CF-Connecting-IP does not reset the rate limit');
+
+  // Behind a TLS proxy the origin is https; WEBIDE_NOINDEX restores Disallow-all + noindex
+  const prodEn = await rawHttp(PROD_PORT, '/en', 'GET', { host: 'ide.example.com', 'user-agent': BROWSER_UA, 'x-real-ip': '203.0.113.12', 'x-forwarded-proto': 'https' });
+  assert.ok(prodEn.body.includes('href="https://ide.example.com/en"'), 'uses forwarded https origin');
+  assert.ok(prodEn.headers['x-robots-tag'].includes('noindex'), 'NOINDEX sets noindex header');
+  const prodRobots = await rawHttp(PROD_PORT, '/robots.txt', 'GET', { host: 'ide.example.com', 'user-agent': BROWSER_UA });
+  assert.ok(prodRobots.body.includes('Disallow: /\n') && !prodRobots.body.includes('Sitemap'), 'NOINDEX robots disallows all');
+  const prodBot = await rawHttp(PROD_PORT, '/en', 'GET', { host: 'ide.example.com', 'user-agent': 'Googlebot/2.1', 'x-real-ip': '203.0.113.13' });
+  assert.equal(prodBot.status, 403, 'NOINDEX blocks search bots');
+  const evilPort = await rawHttp(PROD_PORT, '/en', 'GET', { host: 'ide.example.com:"><x', 'user-agent': BROWSER_UA, 'x-real-ip': '203.0.113.14' });
+  assert.ok(!evilPort.body.includes('"><x'), 'Host port is not echoed into HTML');
+
+  // Step 3 integration: the companion is a separate user-run process (the bridge above
+  // still executes nothing). Verify pairing-token auth, root-confined fs, exec, git and
+  // the WebSocket terminal end to end.
+  const compRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'webide-comp-')));
+  const COMP_PORT = 47431, CB = `http://127.0.0.1:${COMP_PORT}`, CT = 'test-pairing-token';
+  companionProc = spawn(process.execPath, [companionFile, '--root', compRoot, '--port', String(COMP_PORT), '--token', CT], { stdio: 'inherit' });
+  try {
+    await waitReady(CB);
+    const ch = { authorization: 'Bearer ' + CT, 'content-type': 'application/json' };
+    assert.equal((await fetch(CB + '/fs/list?path=')).status, 401, 'companion rejects missing pairing token');
+    const wr = await fetch(CB + '/fs/write', { method: 'POST', headers: ch, body: JSON.stringify({ path: 'a/b.txt', content: Buffer.from('hello blob').toString('base64') }) });
+    assert.equal(wr.status, 200, 'companion fs/write inside root');
+    assert.equal(await (await fetch(CB + '/fs/read?path=a/b.txt', { headers: ch })).text(), 'hello blob', 'companion fs/read round-trips');
+    const lst = await (await fetch(CB + '/fs/list?path=a', { headers: ch })).json();
+    assert.ok(lst.entries.some(e => e.name === 'b.txt'), 'companion fs/list sees the file');
+    assert.equal((await fetch(CB + '/fs/read?path=' + encodeURIComponent('../outside.txt'), { headers: ch })).status, 403, 'companion blocks path escape from its root');
+    const ex = await (await fetch(CB + '/exec', { method: 'POST', headers: ch, body: JSON.stringify({ cmd: 'echo', args: ['comp-exec-ok'] }) })).json();
+    assert.equal(ex.code, 0); assert.ok(ex.stdout.includes('comp-exec-ok'), 'companion exec runs a real command');
+    const gi = await (await fetch(CB + '/git', { method: 'POST', headers: ch, body: JSON.stringify({ args: ['init'] }) })).json();
+    assert.equal(gi.code, 0, 'companion git init works');
+    const gs = await (await fetch(CB + '/git', { method: 'POST', headers: ch, body: JSON.stringify({ args: ['status', '--porcelain'] }) })).json();
+    assert.ok(gs.stdout.includes('a/'), 'companion git status sees untracked files');
+    // WebSocket terminal: minimal RFC 6455 client (masked text frames out, plain frames in).
+    const wsOut = await new Promise((resolve, reject) => {
+      const key = Buffer.from('0123456789abcdef').toString('base64');
+      const rq = http.request({ host: '127.0.0.1', port: COMP_PORT, path: '/term?token=' + CT, headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-key': key, 'sec-websocket-version': '13' } });
+      const timer = setTimeout(() => reject(new Error('companion terminal timed out')), 8000);
+      rq.on('upgrade', (res, socket) => {
+        let buf = Buffer.alloc(0), text = '';
+        const mask = Buffer.from([1, 2, 3, 4]);
+        const payload = Buffer.from(JSON.stringify({ t: 'i', d: 'echo comp-ws-ok\n' }));
+        const head = Buffer.from([0x81, 0x80 | payload.length]);
+        socket.write(Buffer.concat([head, mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]))]));
+        socket.on('data', chunk => {
+          buf = Buffer.concat([buf, chunk]);
+          for (;;) {
+            if (buf.length < 2) return;
+            let len = buf[1] & 0x7f, off = 2;
+            if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+            else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+            if (buf.length < off + len) return;
+            const frame = buf.subarray(off, off + len); buf = buf.subarray(off + len);
+            try { const m = JSON.parse(frame.toString('utf8')); if (m.t === 'o') text += m.d; } catch {}
+            if (text.includes('comp-ws-ok')) { clearTimeout(timer); socket.destroy(); resolve(text); return; }
+          }
+        });
+        socket.on('error', reject);
+      });
+      rq.on('error', reject);
+      rq.end();
+    });
+    assert.ok(wsOut.includes('comp-ws-ok'), 'companion WebSocket terminal echoes a real shell');
+    // Default companion without --enable-sys-tools rejects /sys/* endpoints
+    const defHealth = await (await fetch(CB + '/health')).json();
+    assert.equal(defHealth.sysTools, false, 'companion disables sysTools by default');
+    assert.equal((await fetch(CB + '/sys/metrics', { headers: ch })).status, 403, 'companion rejects /sys/* when --enable-sys-tools is omitted');
+  } finally {
+    companionProc.kill(); companionProc = null;
+  }
+
+  // Companion with --enable-sys-tools enabled (Tier B tools)
+  const COMP_SYS_PORT = 47432, CSB = `http://127.0.0.1:${COMP_SYS_PORT}`;
+  const sysCompProc = spawn(process.execPath, [companionFile, '--root', compRoot, '--port', String(COMP_SYS_PORT), '--token', CT, '--enable-sys-tools'], { stdio: 'inherit' });
+  try {
+    await waitReady(CSB);
+    const ch = { authorization: 'Bearer ' + CT, 'content-type': 'application/json' };
+    const sysH = await (await fetch(CSB + '/health')).json();
+    assert.equal(sysH.sysTools, true, 'companion reports sysTools: true when --enable-sys-tools passed');
+    const met = await (await fetch(CSB + '/sys/metrics', { headers: ch })).json();
+    assert.ok(met.cpuCores > 0 && met.memTotal > 0 && met.hostname, '/sys/metrics returns host telemetry');
+    const pts = await (await fetch(CSB + '/sys/ports', { headers: ch })).json();
+    assert.ok(Array.isArray(pts.ports), '/sys/ports returns array');
+    const dl = await (await fetch(CSB + '/sys/disk-lens', { headers: ch })).json();
+    assert.ok(Array.isArray(dl.items), '/sys/disk-lens returns entries');
+    const hst = await (await fetch(CSB + '/sys/hosts', { headers: ch })).json();
+    assert.equal(typeof hst.content, 'string', '/sys/hosts returns hosts content');
+    const cch = await (await fetch(CSB + '/sys/caches', { headers: ch })).json();
+    assert.ok(Array.isArray(cch.caches) && cch.caches.length > 0, '/sys/caches returns allowlisted caches');
+    const prx = await (await fetch(CSB + '/sys/http-proxy', { method: 'POST', headers: ch, body: JSON.stringify({ method: 'GET', url: B + '/health' }) })).json();
+    assert.equal(prx.status, 200);
+    assert.equal(prx.body, 'ok', '/sys/http-proxy proxies HTTP requests');
+    assert.equal(sysH.ssh, true, 'companion reports ssh: true when --enable-sys-tools passed');
+    const sshCfg = await (await fetch(CSB + '/sys/ssh/config', { headers: ch })).json();
+    assert.ok(Array.isArray(sshCfg.hosts), '/sys/ssh/config returns hosts array');
+    const sshKeys = await (await fetch(CSB + '/sys/ssh/keys', { headers: ch })).json();
+    assert.ok(Array.isArray(sshKeys.keys), '/sys/ssh/keys returns keys array');
+    // Verify WS /sys/ssh rejects flag-injection hostnames
+    const sshFlagErr = await new Promise((resolve, reject) => {
+      const key = Buffer.from('0123456789abcdef').toString('base64');
+      const rq = http.request({ host: '127.0.0.1', port: COMP_SYS_PORT, path: '/sys/ssh?token=' + CT, headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-key': key, 'sec-websocket-version': '13' } });
+      const timer = setTimeout(() => reject(new Error('ssh ws test timed out')), 5000);
+      rq.on('upgrade', (_res, socket) => {
+        let buf = Buffer.alloc(0), text = '';
+        const mask = Buffer.from([5, 6, 7, 8]);
+        const payload = Buffer.from(JSON.stringify({ t: 'connect', host: '-oProxyCommand=id', port: 22, user: 'root' }));
+        const head = Buffer.from([0x81, 0x80 | payload.length]);
+        socket.write(Buffer.concat([head, mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]))]));
+        socket.on('data', chunk => {
+          buf = Buffer.concat([buf, chunk]);
+          for (;;) {
+            if (buf.length < 2) return;
+            const len = buf[1] & 0x7f;
+            if (buf.length < 2 + len) return;
+            const frame = buf.subarray(2, 2 + len); buf = buf.subarray(2 + len);
+            try { const m = JSON.parse(frame.toString('utf8')); if (m.t === 'o') text += m.d; } catch {}
+            if (text.includes('Invalid SSH host')) { clearTimeout(timer); socket.destroy(); resolve(text); return; }
+          }
+        });
+        socket.on('error', reject);
+      });
+      rq.on('error', reject);
+      rq.end();
+    });
+    assert.ok(sshFlagErr.includes('Invalid SSH host'), 'WS /sys/ssh blocks flag-injection hosts');
+  } finally {
+    sysCompProc.kill();
+  }
+
+  // Companion with --enable-ssh ONLY (without --enable-sys-tools)
+  const COMP_SSH_PORT = 47433, CSHB = `http://127.0.0.1:${COMP_SSH_PORT}`;
+  const sshOnlyProc = spawn(process.execPath, [companionFile, '--root', compRoot, '--port', String(COMP_SSH_PORT), '--token', CT, '--enable-ssh'], { stdio: 'inherit' });
+  try {
+    await waitReady(CSHB);
+    const ch = { authorization: 'Bearer ' + CT };
+    const pnaPre = await fetch(CSHB + '/health', {
+      method: 'OPTIONS',
+      headers: { origin: 'https://webcoder.example', 'access-control-request-private-network': 'true' },
+    });
+    assert.equal(pnaPre.status, 204, 'companion OPTIONS PNA preflight returns 204');
+    assert.equal(pnaPre.headers.get('access-control-allow-private-network'), 'true', 'companion sets Access-Control-Allow-Private-Network: true');
+    assert.equal(pnaPre.headers.get('access-control-allow-origin'), 'https://webcoder.example', 'companion allows https origin when --origins unset');
+    const badOrig = await fetch(CSHB + '/health', { headers: { origin: 'http://evil.example.com' } });
+    assert.equal(badOrig.status, 403, 'companion rejects non-loopback plain http origin');
+    const h = await (await fetch(CSHB + '/health')).json();
+    assert.equal(h.ssh, true, 'companion --enable-ssh reports ssh: true');
+    assert.equal(h.sysTools, false, 'companion --enable-ssh keeps sysTools: false');
+    assert.equal((await fetch(CSHB + '/sys/ssh/keys', { headers: ch })).status, 200, '--enable-ssh allows /sys/ssh/keys');
+    assert.equal((await fetch(CSHB + '/sys/metrics', { headers: ch })).status, 403, '--enable-ssh keeps /sys/metrics disabled');
+    const compSrc = fs.readFileSync(companionFile, 'utf8');
+    assert.ok(compSrc.includes("'ServerAliveInterval=15'") && compSrc.includes("'ServerAliveCountMax=6'") && compSrc.includes("'TCPKeepAlive=yes'"), 'companion.mjs sets hardened SSH keepalive options');
+    // Verify WS /sys/ssh responds to JSON ping even when piggybacked in Upgrade head buffer
+    const pongRes = await new Promise((resolve, reject) => {
+      const sock = net.connect(COMP_SSH_PORT, '127.0.0.1');
+      const timer = setTimeout(() => { sock.destroy(); reject(new Error('ws ping test timed out')); }, 5000);
+      const payload = Buffer.from(JSON.stringify({ t: 'ping', ts: 123 }));
+      const mask = Buffer.from([1, 2, 3, 4]);
+      const wsFrame = Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]))]);
+      const reqHead = `GET /sys/ssh?token=${CT} HTTP/1.1\r\nHost: 127.0.0.1:${COMP_SSH_PORT}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: ${Buffer.from('fedcba9876543210').toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`;
+      sock.on('connect', () => sock.write(Buffer.concat([Buffer.from(reqHead), wsFrame])));
+      let raw = Buffer.alloc(0), pastHttp = false;
+      sock.on('data', chunk => {
+        raw = Buffer.concat([raw, chunk]);
+        if (!pastHttp) {
+          const i = raw.indexOf('\r\n\r\n');
+          if (i < 0) return;
+          raw = raw.subarray(i + 4);
+          pastHttp = true;
+        }
+        if (raw.length >= 2) {
+          const len = raw[1] & 0x7f;
+          if (raw.length >= 2 + len) {
+            clearTimeout(timer);
+            const body = raw.subarray(2, 2 + len).toString('utf8');
+            sock.destroy();
+            resolve(body);
+          }
+        }
+      });
+      sock.on('error', reject);
+    });
+    assert.ok(pongRes.includes('"t":"pong"') && pongRes.includes('"ts":123'), 'WS /sys/ssh handles piggybacked ping frame and replies pong');
+  } finally {
+    sshOnlyProc.kill();
+    fs.rmSync(compRoot, { recursive: true, force: true });
+  }
+
+  // Option (a) integration: the CLI starts the IDE on a free port, reports status,
+  // and stops it — with its state kept in an isolated HOME.
+  const cliHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'webide-cli-')));
+  const runCli = args => spawnSync(process.execPath, [cliFile, ...args], { env: { ...process.env, HOME: cliHome }, encoding: 'utf8', timeout: 30000 });
+  try {
+    const started = runCli(['start', '--no-open']);
+    assert.equal(started.status, 0, 'CLI start exits 0: ' + started.stderr);
+    assert.ok(/running: http:\/\/127\.0\.0\.1:\d+\//.test(started.stdout), 'CLI start prints the URL');
+    const st = JSON.parse(fs.readFileSync(path.join(cliHome, '.webcoder', 'run.json'), 'utf8'));
+    assert.ok(st.port >= 47321 && st.pid > 0, 'CLI state records pid + auto-picked port');
+    assert.ok((await fetch(`http://127.0.0.1:${st.port}/health`)).ok, 'CLI-started IDE answers /health');
+    const again = runCli(['start', '--no-open']);
+    assert.ok(again.stdout.includes('already running'), 'CLI start is idempotent while running');
+    assert.ok(runCli(['status']).stdout.includes('running'), 'CLI status reports running');
+    assert.ok(runCli(['stop']).stdout.includes('stopped'), 'CLI stop stops the instance');
+    assert.ok(runCli(['status']).stdout.includes('not running'), 'CLI status reports stopped');
+    assert.ok(!(await fetch(`http://127.0.0.1:${st.port}/health`).catch(() => null))?.ok, 'IDE is down after CLI stop');
+  } finally {
+    runCli(['stop']);
+    fs.rmSync(cliHome, { recursive: true, force: true });
+  }
+
+  // Verify ZERO files/folders were created on the server (stateless host)
+  assert.deepEqual(fs.readdirSync(home), [], 'server never writes user files or state to disk');
+
+  console.log('OK: stateless browser-local bridge self-check passed');
+} finally {
+  bridge.kill();
+  prodBridge?.kill();
+  companionProc?.kill();
+  fs.rmSync(home, { recursive: true, force: true });
+}
